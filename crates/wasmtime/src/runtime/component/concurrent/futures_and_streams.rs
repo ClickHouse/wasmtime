@@ -2972,14 +2972,29 @@ impl<T> StoreContextMut<'_, T> {
                 };
             }
             &WriteState::GuestReady { .. } => {
-                let future = consume();
-                transmit.read = ReadState::HostReady {
+                // If the guest writer has a pending event, then don't start
+                // another read event here even if there's some partial data
+                // available. Wait for that to be delivered and wait for the
+                // writer to do something else before a read is triggered.
+                let write_handle = transmit.write_handle;
+                let write_has_event = Waitable::Transmit(write_handle)
+                    .common(state)?
+                    .event
+                    .is_some();
+                let future = if write_has_event {
+                    None
+                } else {
+                    Some(consume())
+                };
+                state.get_mut(id)?.read = ReadState::HostReady {
                     consume,
                     guest_offset: ItemCount::ZERO,
                     cancel: false,
                     cancel_waker: None,
                 };
-                self.0.pipe_from_guest(kind, id, future);
+                if let Some(future) = future {
+                    self.0.pipe_from_guest(kind, id, future);
+                }
             }
             WriteState::HostReady { .. } => {
                 let WriteState::HostReady { produce, .. } = mem::replace(
@@ -4257,6 +4272,8 @@ impl Instance {
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, writer)?;
         let id = TableId::<TransmitHandle>::new(rep);
         log::trace!("guest cancel write {id:?} (handle {writer})");
+
+        // This handle must be "busy" to have anything cancelled.
         match state {
             TransmitLocalState::Write { .. } => {
                 bail!("stream or future write cancelled when no write is pending")
@@ -4266,7 +4283,15 @@ impl Instance {
             }
             TransmitLocalState::Busy => {}
         }
-        let transmit_id = store.concurrent_state_mut()?.get_mut(id)?.state;
+
+        // Double-check that this is indeed the correct handle to cancel a write
+        // from since `Busy` above didn't check that.
+        let state = store.concurrent_state_mut()?;
+        let transmit_id = state.get_mut(id)?.state;
+        if state.get_mut(transmit_id)?.write_handle != id {
+            bail!("passed read end to `{{stream|future}}.cancel-write`")
+        }
+
         let code = self.cancel_write(store, caller, transmit_id, async_)?;
         if !matches!(code, ReturnCode::Blocked) {
             let state =
@@ -4292,6 +4317,8 @@ impl Instance {
             get_mut_by_index_from(self.id().get_mut(store).table_for_transmit(ty), ty, reader)?;
         let id = TableId::<TransmitHandle>::new(rep);
         log::trace!("guest cancel read {id:?} (handle {reader})");
+
+        // This handle must be "busy" to have anything cancelled.
         match state {
             TransmitLocalState::Read { .. } => {
                 bail!("stream or future read cancelled when no read is pending")
@@ -4301,7 +4328,15 @@ impl Instance {
             }
             TransmitLocalState::Busy => {}
         }
-        let transmit_id = store.concurrent_state_mut()?.get_mut(id)?.state;
+
+        // Double-check that this is indeed the correct handle to cancel a read
+        // from since `Busy` above didn't check that.
+        let state = store.concurrent_state_mut()?;
+        let transmit_id = state.get_mut(id)?.state;
+        if state.get_mut(transmit_id)?.read_handle != id {
+            bail!("passed write end to `{{stream|future}}.cancel-read`")
+        }
+
         let code = self.cancel_read(store, caller, transmit_id, async_)?;
         if !matches!(code, ReturnCode::Blocked) {
             let state =
