@@ -2,11 +2,21 @@ use crate::{wasm_frame_vec_t, wasm_name_t};
 use wasmtime::{Error, Result, format_err};
 
 #[repr(C)]
+#[cfg_attr(wasmtime_cfi, cfi_encoding = "14wasmtime_error")]
 pub struct wasmtime_error_t {
     error: Error,
 }
 
 wasmtime_c_api_macros::declare_own!(wasmtime_error_t);
+
+/// Takes ownership of an error returned by a C callback. Null means no error.
+pub(crate) unsafe fn error_from_raw(error: *mut wasmtime_error_t) -> Option<Box<wasmtime_error_t>> {
+    if error.is_null() {
+        None
+    } else {
+        Some(Box::from_raw(error))
+    }
+}
 
 impl From<Error> for wasmtime_error_t {
     fn from(error: Error) -> wasmtime_error_t {
@@ -39,6 +49,28 @@ pub(crate) fn handle_result<T>(
             None
         }
         Err(error) => Some(Box::new(wasmtime_error_t { error })),
+    }
+}
+
+/// Runs `f`, turning a panic into an error: a panic that unwinds out of an `extern "C"` function aborts the process.
+pub(crate) fn catch_panic(
+    f: impl FnOnce() -> Option<Box<wasmtime_error_t>>,
+) -> Option<Box<wasmtime_error_t>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(panic) => Some(Box::new(wasmtime_error_t {
+            error: error_from_panic(panic),
+        })),
+    }
+}
+
+pub(crate) fn error_from_panic(panic: Box<dyn std::any::Any + Send>) -> Error {
+    if let Some(msg) = panic.downcast_ref::<String>() {
+        Error::msg(msg.clone())
+    } else if let Some(msg) = panic.downcast_ref::<&'static str>() {
+        Error::msg(*msg)
+    } else {
+        Error::msg("rust panic happened")
     }
 }
 
